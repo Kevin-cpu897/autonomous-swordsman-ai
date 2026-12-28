@@ -1,13 +1,18 @@
 -- Memory.lua
--- Memoria del espadachín: lo que aprendió de combates anteriores.
---  * Resultados por acción (media móvil exponencial): qué le funciona.
---  * Patrones enemigos: qué ataca cada enemigo y en qué situación.
---  * Errores: decisiones que terminaron mal, para analizarlas luego.
---  * Preferencias: acciones y rangos que el espadachín ha ido favoreciendo.
---  * Estadísticas de combate.
+-- Memoria del espadachín, persistente y acotada en tamaño.
 --
--- Pura y serializable (Memory.Serialize / Memory.Deserialize). El guardado
--- real (DataStore) lo hace la capa de servidor, nunca el cliente.
+--  * actions[name]     : media móvil del resultado de cada acción + contadores.
+--  * weapons[id]       : estadísticas por arma propia (éxito en golpes, esquivas, paradas).
+--  * matchups[key]     : resultado por par "miArma>armaRival" (aprendido, no fijo).
+--  * rivals[id]        : patrones del rival: cuántas veces usó cada acción y en qué
+--                        contexto (distancia, vida). Se conservan sólo los últimos N.
+--  * mistakes          : últimos errores con su causa, para analizarlos.
+--  * lessons           : frases breves de lo aprendido.
+--  * stats             : contadores de combates.
+--
+-- Optimización: los datos por rival se acotan (maxRivalSamples), los errores y
+-- lecciones tienen tope, y Serialize() devuelve sólo tablas JSON-compatibles
+-- con claves cortas. Así cabe en DataStore sin crecer sin límite.
 
 local Config = require(script.Parent.Config)
 
@@ -15,156 +20,180 @@ local Memory = {}
 Memory.__index = Memory
 
 local ALPHA = Config.Learning.emaAlpha
+local MATCHUP_ALPHA = Config.Learning.matchupAlpha
+local MAX_RIVAL_SAMPLES = 60
+local MAX_MISTAKES = Config.Learning.maxMistakes
+local MAX_LESSONS = Config.Learning.maxLessons
+local VERSION = 2
 
-local function newActionStat()
-	return { uses = 0, score = 0.5, hits = 0, whiffs = 0, dodged = 0 }
+local function freshStat()
+	return { uses = 0, score = 0.5, hits = 0, whiffs = 0, parried = 0, dodged = 0, blocked = 0 }
 end
 
 function Memory.new(data)
 	local self = setmetatable({}, Memory)
 	data = data or {}
-	self.actions = data.actions or {}          -- [actionName] = stat
-	self.enemies = data.enemies or {}          -- [enemyId] = { attacks = { {kind, ctx, t} }, kindCounts = {light=n,...}, lastStyle }
-	self.mistakes = data.mistakes or {}        -- lista de errores
-	self.preferences = data.preferences or {}  -- [actionName] = número de veces que la eligió con ventaja
-	self.stats = data.stats or {
-		fights = 0, wins = 0, losses = 0, damageDealt = 0, damageTaken = 0,
-		dodges = 0, blocks = 0, counters = 0, perfectDodges = 0,
-	}
-	self.history = data.history or {}          -- últimas decisiones (monotonía)
-	self.lessons = data.lessons or {}          -- resúmenes cortos de lo aprendido
+	self.actions = data.actions or {}
+	self.weapons = data.weapons or {}
+	self.matchups = data.matchups or {}
+	self.rivals = data.rivals or {}
+	self.mistakes = data.mistakes or {}
+	self.lessons = data.lessons or {}
+	self.stats = data.stats or { fights = 0, wins = 0, losses = 0, damageDealt = 0, damageTaken = 0 }
+	self.history = {}      -- acciones recientes (no se guarda)
+	self.recentDefense = {}
 	return self
 end
 
-function Memory:stat(action)
-	local s = self.actions[action]
-	if not s then
-		s = newActionStat()
-		self.actions[action] = s
-	end
+function Memory:stat(name)
+	local s = self.actions[name]
+	if not s then s = freshStat(); self.actions[name] = s end
 	return s
 end
 
--- Registra el resultado de una acción. outcome: "hit" | "whiff" | "dodged" | "neutral" | "good" | "bad"
--- value: -1..1 (qué tan bien salió).
-function Memory:recordOutcome(action, outcome, value)
-	local s = self:stat(action)
+-- value en -1..1. outcome: "hit" | "whiff" | "parried" | "dodged" | "blocked" | "hurt" | "good" | "bad"
+function Memory:recordOutcome(name, outcome, value)
+	local s = self:stat(name)
 	s.uses = s.uses + 1
 	if outcome == "hit" then s.hits = s.hits + 1
 	elseif outcome == "whiff" then s.whiffs = s.whiffs + 1
-	elseif outcome == "dodged" then s.dodged = s.dodged + 1 end
+	elseif outcome == "parried" then s.parried = s.parried + 1
+	elseif outcome == "dodged" then s.dodged = s.dodged + 1
+	elseif outcome == "blocked" then s.blocked = s.blocked + 1 end
 	value = math.max(-1, math.min(1, value or 0))
-	local normalized = (value + 1) / 2 -- 0..1
-	s.score = s.score * (1 - ALPHA) + normalized * ALPHA
+	s.score = s.score * (1 - ALPHA) + ((value + 1) / 2) * ALPHA
 	return s
 end
 
--- Registra un ataque observado de un enemigo para reconocer patrones.
--- ctx = { range = "close"|"mid"|"far", hpBand = "high"|"mid"|"low" }
-function Memory:recordEnemyAttack(enemyId, kind, ctx)
-	local e = self.enemies[enemyId]
-	if not e then
-		e = { attacks = {}, kindCounts = {}, total = 0 }
-		self.enemies[enemyId] = e
-	end
-	e.kindCounts[kind] = (e.kindCounts[kind] or 0) + 1
-	e.total = e.total + 1
-	table.insert(e.attacks, { kind = kind, range = ctx and ctx.range, hpBand = ctx and ctx.hpBand })
-	while #e.attacks > Config.Learning.maxEnemyAttacks do
-		table.remove(e.attacks, 1)
-	end
+function Memory:weaponStat(weaponId)
+	local w = self.weapons[weaponId]
+	if not w then w = { uses = 0, hits = 0, misses = 0, score = 0.5 }; self.weapons[weaponId] = w end
+	return w
 end
 
--- Probabilidad estimada de que el enemigo use `kind` (suavizada con prior uniforme).
-function Memory:predictEnemy(enemyId, kind, ctx)
-	local e = self.enemies[enemyId]
-	if not e or e.total == 0 then return 0.25 end
-	local count = 0
-	local considered = 0
-	for _, a in ipairs(e.attacks) do
-		local matchCtx = (not ctx) or (a.range == ctx.range)
-		if matchCtx then
-			considered = considered + 1
-			if a.kind == kind then count = count + 1 end
+function Memory:recordWeaponUse(weaponId, success, value)
+	local w = self:weaponStat(weaponId)
+	w.uses = w.uses + 1
+	if success then w.hits = w.hits + 1 else w.misses = w.misses + 1 end
+	value = math.max(-1, math.min(1, value or 0))
+	w.score = w.score * (1 - ALPHA) + ((value + 1) / 2) * ALPHA
+end
+
+-- Matchup aprendido entre mi arma y la del rival. value -1..1 (a mi favor = positivo).
+function Memory:recordMatchup(mine, theirs, value)
+	local key = mine .. ">" .. theirs
+	local m = self.matchups[key]
+	if not m then m = { n = 0, score = 0.5 }; self.matchups[key] = m end
+	m.n = m.n + 1
+	value = math.max(-1, math.min(1, value or 0))
+	m.score = m.score * (1 - MATCHUP_ALPHA) + ((value + 1) / 2) * MATCHUP_ALPHA
+end
+
+-- Ventaja aprendida del matchup (-1..1). Sin datos, 0.
+function Memory:matchupEdge(mine, theirs)
+	local m = self.matchups[mine .. ">" .. theirs]
+	if not m or m.n < 3 then return 0 end
+	return (m.score - 0.5) * 2
+end
+
+-- Patrones del rival.
+function Memory:rivalRecord(id)
+	local r = self.rivals[id]
+	if not r then
+		r = { samples = {}, counts = {}, total = 0 }
+		self.rivals[id] = r
+	end
+	return r
+end
+
+-- Registra un ataque observado del rival. ctx = { band, hpBand }.
+function Memory:recordRivalAttack(id, action, ctx)
+	local r = self:rivalRecord(id)
+	r.counts[action] = (r.counts[action] or 0) + 1
+	r.total = r.total + 1
+	table.insert(r.samples, { a = action, b = ctx and ctx.band or "?", h = ctx and ctx.hpBand or "?" })
+	while #r.samples > MAX_RIVAL_SAMPLES do table.remove(r.samples, 1) end
+end
+
+-- Probabilidad de que el rival use `action`, con prior uniforme y contexto si hay datos.
+function Memory:predictRival(id, action, band)
+	local r = self.rivals[id]
+	if not r or r.total == 0 then return 1 / 7 end
+	local hits, n = 0, 0
+	for _, s in ipairs(r.samples) do
+		if (not band) or s.b == band then
+			n = n + 1
+			if s.a == action then hits = hits + 1 end
 		end
 	end
-	if considered < 3 then
-		-- Pocos datos en este contexto: usar el total.
-		return (e.kindCounts[kind] or 0) / e.total
+	if n < 4 then
+		return ((r.counts[action] or 0) + 0.5) / (r.total + 3.5)
 	end
-	return (count + 0.5) / (considered + 2)
+	return (hits + 0.5) / (n + 3.5)
 end
 
--- Qué tan "predecible" es un enemigo: 0 = al azar, 1 = siempre el mismo golpe.
-function Memory:enemyPredictability(enemyId)
-	local e = self.enemies[enemyId]
-	if not e or e.total < 5 then return 0 end
-	local maxCount = 0
-	for _, c in pairs(e.kindCounts) do
-		if c > maxCount then maxCount = c end
+-- Qué tan predecible es el rival: 0 = al azar, 1 = siempre la misma acción.
+function Memory:rivalPredictability(id)
+	local r = self.rivals[id]
+	if not r or r.total < 6 then return 0 end
+	local max = 0
+	for _, c in pairs(r.counts) do if c > max then max = c end end
+	return max / r.total
+end
+
+-- Acción más frecuente del rival en un contexto (para anticipar).
+function Memory:rivalFavorite(id, band)
+	local r = self.rivals[id]
+	if not r then return nil end
+	local counts, best, bestN = {}, nil, 0
+	for _, s in ipairs(r.samples) do
+		if (not band) or s.b == band then
+			counts[s.a] = (counts[s.a] or 0) + 1
+		end
 	end
-	return maxCount / e.total
+	for a, c in pairs(counts) do if c > bestN then best, bestN = a, c end end
+	return best, bestN
 end
 
 function Memory:recordMistake(entry)
 	table.insert(self.mistakes, entry)
-	while #self.mistakes > Config.Learning.maxMistakes do
-		table.remove(self.mistakes, 1)
-	end
-end
-
-function Memory:recordPreference(action)
-	self.preferences[action] = (self.preferences[action] or 0) + 1
-end
-
-function Memory:pushHistory(action)
-	table.insert(self.history, action)
-	while #self.history > Config.Learning.historyLength do
-		table.remove(self.history, 1)
-	end
-end
-
--- Cuántas veces seguidas (al final del historial) se ha usado la misma acción.
-function Memory:streakOf(action)
-	local n = 0
-	for i = #self.history, 1, -1 do
-		if self.history[i] == action then n = n + 1 else break end
-	end
-	return n
-end
-
--- Frecuencia de una acción en el historial reciente (0..1).
-function Memory:recentShare(action)
-	if #self.history == 0 then return 0 end
-	local n = 0
-	for _, a in ipairs(self.history) do
-		if a == action then n = n + 1 end
-	end
-	return n / #self.history
+	while #self.mistakes > MAX_MISTAKES do table.remove(self.mistakes, 1) end
 end
 
 function Memory:addLesson(text)
 	table.insert(self.lessons, text)
-	while #self.lessons > 20 do table.remove(self.lessons, 1) end
+	while #self.lessons > MAX_LESSONS do table.remove(self.lessons, 1) end
 end
 
--- Cierra un combate y actualiza estadísticas y lecciones.
+function Memory:pushHistory(name)
+	table.insert(self.history, name)
+	while #self.history > Config.Learning.historyLength do table.remove(self.history, 1) end
+end
+
+function Memory:streakOf(name)
+	local n = 0
+	for i = #self.history, 1, -1 do
+		if self.history[i] == name then n = n + 1 else break end
+	end
+	return n
+end
+
+function Memory:recentShare(name)
+	if #self.history == 0 then return 0 end
+	local n = 0
+	for _, a in ipairs(self.history) do if a == name then n = n + 1 end end
+	return n / #self.history
+end
+
+-- Cierra un combate. summary = { won, damageDealt, damageTaken, topMistake, bestAction }
 function Memory:endFight(summary)
 	local st = self.stats
 	st.fights = st.fights + 1
 	if summary.won then st.wins = st.wins + 1 else st.losses = st.losses + 1 end
 	st.damageDealt = st.damageDealt + (summary.damageDealt or 0)
 	st.damageTaken = st.damageTaken + (summary.damageTaken or 0)
-	st.dodges = st.dodges + (summary.dodges or 0)
-	st.blocks = st.blocks + (summary.blocks or 0)
-	st.counters = st.counters + (summary.counters or 0)
-	st.perfectDodges = st.perfectDodges + (summary.perfectDodges or 0)
-
-	if not summary.won and summary.topMistake then
-		self:addLesson(summary.topMistake)
-	elseif summary.won and summary.bestAction then
-		self:addLesson("Funcionó: " .. summary.bestAction)
-	end
+	if not summary.won and summary.topMistake then self:addLesson(summary.topMistake)
+	elseif summary.won and summary.bestAction then self:addLesson("Funcionó: " .. summary.bestAction) end
 	self.history = {}
 end
 
@@ -173,21 +202,40 @@ function Memory:winRate()
 	return self.stats.wins / self.stats.fights
 end
 
--- Serialización a tabla plana (sólo tipos JSON-compatibles).
+-- Forma compacta para DataStore. Las muestras por rival se reducen a pares cortos.
 function Memory:Serialize()
+	local rivals = {}
+	for id, r in pairs(self.rivals) do
+		local samples = {}
+		for _, s in ipairs(r.samples) do samples[#samples + 1] = { s.a, s.b, s.h } end
+		rivals[id] = { c = r.counts, t = r.total, s = samples }
+	end
 	return {
-		actions = self.actions,
-		enemies = self.enemies,
-		mistakes = self.mistakes,
-		preferences = self.preferences,
-		stats = self.stats,
-		lessons = self.lessons,
-		-- history no se guarda: es de combate en curso.
+		v = VERSION,
+		a = self.actions,
+		w = self.weapons,
+		m = self.matchups,
+		r = rivals,
+		e = self.mistakes,
+		l = self.lessons,
+		st = self.stats,
 	}
 end
 
 function Memory.Deserialize(data)
-	return Memory.new(data)
+	if type(data) ~= "table" then return Memory.new() end
+	-- Compatibilidad con la forma antigua (sin "v").
+	if not data.v then return Memory.new(data) end
+	local rivals = {}
+	for id, r in pairs(data.r or {}) do
+		local samples = {}
+		for _, s in ipairs(r.s or {}) do samples[#samples + 1] = { a = s[1], b = s[2], h = s[3] } end
+		rivals[id] = { counts = r.c or {}, total = r.t or 0, samples = samples }
+	end
+	return Memory.new({
+		actions = data.a, weapons = data.w, matchups = data.m, rivals = rivals,
+		mistakes = data.e, lessons = data.l, stats = data.st,
+	})
 end
 
 return Memory

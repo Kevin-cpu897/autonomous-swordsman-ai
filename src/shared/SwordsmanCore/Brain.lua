@@ -1,17 +1,16 @@
 -- Brain.lua
--- Orquestador del espadachín. Puro (sin Roblox): recibe snapshots, devuelve
--- intenciones. El servidor es quien las traduce a acciones reales (ActionAdapter).
+-- Orquestador del espadachín. Recibe lo observable del combate, decide, y aprende
+-- de los resultados reales (eventos del motor). Es puro: no toca Roblox.
 --
 -- Modos de control:
---   "off"     : la IA no actúa.
---   "auto"    : la IA controla al personaje.
---   "paused"  : la IA conserva su estado pero no actúa. Se reanuda con "auto".
---   "manual"  : el jugador controla todo; la IA sólo observa y aprende.
---   "shared"  : la IA actúa cuando el jugador está inactivo; si el jugador
---               pulsa algo, toma el control durante un rato (takeoverWindow).
+--   "off"    : no actúa.
+--   "auto"   : controla al personaje.
+--   "paused" : conserva estado, no actúa; se reanuda con "auto".
+--   "manual" : el jugador controla; la IA sólo observa y aprende.
+--   "shared" : actúa cuando el jugador no pulsa; si pulsa, cede un momento.
 --
--- Percibe con retraso: decide con el snapshot de hace `reactionTime` segundos,
--- así no reacciona perfectamente a golpes que aún no ha visto.
+-- Percibe con retraso de reacción (según dificultad y velocidad del panel):
+-- decide con lo que "vio" hace un rato, así no reacciona perfecto.
 
 local Config = require(script.Parent.Config)
 local Styles = require(script.Parent.Styles)
@@ -20,11 +19,14 @@ local Perception = require(script.Parent.Perception)
 local Memory = require(script.Parent.Memory)
 local Decision = require(script.Parent.Decision)
 local Narrator = require(script.Parent.Narrator)
+local Weapons = require(script.Parent.Weapons)
 
 local Brain = {}
 Brain.__index = Brain
 
-Brain.TAKEOVER_WINDOW = 1.5 -- segundos que la IA cede tras una pulsación del jugador en modo compartido
+Brain.TAKEOVER_WINDOW = 1.5
+
+local MODES = { off = true, auto = true, paused = true, manual = true, shared = true }
 
 function Brain.new(opts)
 	opts = opts or {}
@@ -33,100 +35,150 @@ function Brain.new(opts)
 	self.styleId = opts.styleId or "Equilibrado"
 	self.personalityId = opts.personalityId or "Disciplinado"
 	self.difficultyId = opts.difficultyId or "Normal"
-	self.reactionSpeed = opts.reactionSpeed or 1.0 -- multiplicador del usuario (0.5..2)
-	self.allowed = opts.allowed or nil            -- nil = todas; o tabla { [name] = true }
-	self.memory = opts.memory and Memory.new(opts.memory) or Memory.new()
+	self.reactionSpeed = opts.reactionSpeed or Config.Settings.reactionSpeed.default
+	self.aggression = opts.aggression or Config.Settings.aggression.default
+	self.strategy = opts.strategy or Config.Settings.strategy.default
+	self.weaponId = opts.weaponId or "Espada"
+	self.allowed = nil
+	self.memory = opts.memory and Memory.Deserialize(opts.memory) or Memory.new()
 	self.cooldowns = {}
-	self.snapshots = {}                           -- buffer para el retraso de reacción
-	self.seenAttacks = {}                         -- ataques ya registrados (evita contarlos dos veces)
+	self.snapshots = {}
 	self.lastDecisionAt = -math.huge
 	self.lastPlayerInputAt = -math.huge
-	self.recentDefense = nil                      -- { kind, age } para contraataques
-	self.log = {}                                 -- registro de decisiones (para el panel)
+	self.lastAttackAt = nil
+	self.lockedUntil = -math.huge
+	self.counterWindow = 0
+	self.log = {}
 	self.fight = nil
 	self.rng = opts.rng or math.random
 	self.mood = { confidence = 0.5, frustration = 0 }
+	self.pendingOutcome = nil
+	self.lastRivalSeen = nil
+	self.lastRivalPhase = nil
+	self.lastRivalAction = nil
 	return self
 end
 
-function Brain:style() return Styles.Get(self.styleId) end
+-- Ajustes expuestos por el panel -----------------------------------------------
+function Brain:style() return Styles.Tuned(self.styleId, self.aggression, self.strategy) end
 function Brain:personality() return Personality.Get(self.personalityId) end
 function Brain:difficulty() return Config.Difficulty[self.difficultyId] or Config.Difficulty.Normal end
 
 function Brain:setMode(mode)
-	local valid = { off = true, auto = true, paused = true, manual = true, shared = true }
-	assert(valid[mode], "modo inválido: " .. tostring(mode))
-	if mode == "auto" or mode == "shared" then
-		if not self.fight then self:startFight() end
-	end
+	assert(MODES[mode], "modo inválido: " .. tostring(mode))
+	if (mode == "auto" or mode == "shared") and not self.fight then self:startFight() end
 	if mode == "off" then self.fight = nil end
 	self.mode = mode
 	self:_log("modo", "Modo: " .. mode)
 end
 
-function Brain:setStyle(id) self.styleId = Styles.Profiles[id] and id or self.styleId; self:_log("estilo", "Estilo: " .. self.styleId) end
-function Brain:setPersonality(id) self.personalityId = Personality.Profiles[id] and id or self.personalityId; self:_log("personalidad", "Personalidad: " .. self.personalityId) end
-function Brain:setDifficulty(id) self.difficultyId = Config.Difficulty[id] and id or self.difficultyId; self:_log("dificultad", "Dificultad: " .. self.difficultyId) end
-function Brain:setReactionSpeed(v) self.reactionSpeed = math.max(0.5, math.min(2, v)) end
+function Brain:setStyle(id)
+	if Styles.Profiles[id] then self.styleId = id; self:_log("estilo", "Estilo: " .. id) end
+end
+function Brain:setPersonality(id)
+	if Personality.Profiles[id] then self.personalityId = id; self:_log("personalidad", "Personalidad: " .. id) end
+end
+function Brain:setDifficulty(id)
+	if Config.Difficulty[id] then self.difficultyId = id; self:_log("dificultad", "Dificultad: " .. id) end
+end
+function Brain:setWeapon(id)
+	if Weapons.Catalog[id] then self.weaponId = id; self:_log("arma", "Arma: " .. Weapons.Get(id).name) end
+end
+local function clampSetting(v, s) return math.max(s.min, math.min(s.max, v)) end
+function Brain:setReactionSpeed(v) self.reactionSpeed = clampSetting(v, Config.Settings.reactionSpeed) end
+function Brain:setAggression(v) self.aggression = clampSetting(v, Config.Settings.aggression) end
+function Brain:setStrategy(v) self.strategy = clampSetting(v, Config.Settings.strategy) end
 
--- Selección de acciones permitidas (nil = todas).
+-- Acciones permitidas (nil = todas). Recibe una lista de nombres.
 function Brain:setAllowed(list)
 	if list == nil then self.allowed = nil; return end
 	local t = {}
-	for _, name in ipairs(list) do
-		if Config.Actions[name] then t[name] = true end
-	end
+	for _, name in ipairs(list) do if Config.Actions[name] then t[name] = true end end
 	self.allowed = t
 end
 
 function Brain:startFight()
 	self.fight = {
-		startedAt = 0, damageDealt = 0, damageTaken = 0, dodges = 0, blocks = 0,
-		counters = 0, perfectDodges = 0, mistakes = {}, actionsUsed = {}, lastHp = nil,
+		damageDealt = 0, damageTaken = 0, dodges = 0, perfectDodges = 0, blocks = 0,
+		parries = 0, counters = 0, whiffs = 0, mistakes = {}, actionsUsed = {},
 	}
+	self.snapshots = {}
+	self.lastDecisionAt = -math.huge
+	self.lastAttackAt = nil
+	self.cooldowns = {}
 end
 
--- Registra un evento de combate y lo aprende.
--- ev = { type = "hit"|"hit_taken"|"dodged"|"blocked"|"whiff"|"countered"|"perfect_dodge", action, enemyId, kind, damage, time }
+-- Notifica la entrada del jugador (sólo afecta al modo compartido).
+function Brain:notifyPlayerInput(now)
+	self.lastPlayerInputAt = now or 0
+end
+
+function Brain:isPlayerTakingOver(now)
+	return (now - self.lastPlayerInputAt) < Brain.TAKEOVER_WINDOW
+end
+
+-- Registra un resultado de combate y aprende de él.
+-- ev = { type, action, rivalId, damage, rivalWeaponId, time, ... }
+-- type: "hit" | "whiff" | "dodged" | "perfect_dodge" | "blocked" | "parried" | "countered" | "hurt" | "guardbreak"
 function Brain:onEvent(ev)
 	local f = self.fight
 	local now = ev.time or 0
+	local rivalWeapon = ev.rivalWeaponId
+	local mine = self.weaponId
+
 	if ev.type == "hit" then
 		if f then f.damageDealt = f.damageDealt + (ev.damage or 0) end
-		self.memory:recordOutcome(ev.action, "hit", 0.7)
+		self.memory:recordOutcome(ev.action, "hit", 0.8)
+		self.memory:recordWeaponUse(mine, true, 0.8)
+		if rivalWeapon then self.memory:recordMatchup(mine, rivalWeapon, 0.7) end
 		self.mood.confidence = math.min(1, self.mood.confidence + 0.05)
 		self.mood.frustration = math.max(0, self.mood.frustration - 0.1)
+
 	elseif ev.type == "whiff" then
+		if f then f.whiffs = f.whiffs + 1 end
 		self.memory:recordOutcome(ev.action, "whiff", -0.6)
-		self:_mistake(now, ev.action, "Fallé el golpe: el enemigo no estaba al alcance o se apartó.")
+		self.memory:recordWeaponUse(mine, false, -0.5)
+		self:_mistake(now, ev.action, "Fallé el golpe: el rival no estaba al alcance.")
 		self.mood.frustration = math.min(1, self.mood.frustration + 0.15)
-	elseif ev.type == "hit_taken" then
+
+	elseif ev.type == "hurt" then
+		-- ev.defenseAction: la defensa que la IA tenía elegida (o "Wait" si no reaccionó).
+		-- Lo emite el puente de combate cuando el espadachín recibe daño.
 		if f then f.damageTaken = f.damageTaken + (ev.damage or 0) end
-		self.memory:recordOutcome(ev.defenseAction or "Wait", "bad", -0.8)
-		self:_mistake(now, ev.defenseAction or "Wait", "Me alcanzaron: llegué tarde a la defensa.")
+		local act = ev.defenseAction or "Wait"
+		self.memory:recordOutcome(act, "bad", -0.8)
+		self:_mistake(now, act, "Me alcanzaron: llegué tarde a la defensa.")
 		self.mood.frustration = math.min(1, self.mood.frustration + 0.2)
 		self.mood.confidence = math.max(0, self.mood.confidence - 0.08)
+
 	elseif ev.type == "dodged" or ev.type == "perfect_dodge" then
 		if f then
 			f.dodges = f.dodges + 1
 			if ev.type == "perfect_dodge" then f.perfectDodges = f.perfectDodges + 1 end
 		end
-		self.memory:recordOutcome(ev.action, "good", ev.type == "perfect_dodge" and 1 or 0.6)
-		self.recentDefense = { kind = "dodge", age = 0 }
+		self.memory:recordOutcome(ev.action, "dodged", ev.type == "perfect_dodge" and 1 or 0.6)
+		self.counterWindow = Config.Timing.dodgeWindowMax
 		self.mood.confidence = math.min(1, self.mood.confidence + 0.06)
+
 	elseif ev.type == "blocked" then
 		if f then f.blocks = f.blocks + 1 end
-		self.memory:recordOutcome(ev.action, "good", 0.5)
-		self.recentDefense = { kind = "block", age = 0 }
+		self.memory:recordOutcome(ev.action, "blocked", 0.5)
+
+	elseif ev.type == "parried" then
+		if f then f.parries = f.parries + 1 end
+		self.memory:recordOutcome(ev.action, "parried", -0.4)
+		self.counterWindow = Config.Combat.parryCounterWindow
+		self:_mistake(now, ev.action, "Me pararon: el golpe quedó expuesto.")
+
 	elseif ev.type == "countered" then
 		if f then f.counters = f.counters + 1 end
 		self.memory:recordOutcome(ev.action, "hit", 1)
-		self.memory:recordPreference(ev.action)
+		self.memory:recordWeaponUse(mine, true, 1)
 	end
 
-	-- Patrones enemigos: cada ataque que se observa se registra.
-	if ev.enemyId and ev.kind then
-		self.memory:recordEnemyAttack(ev.enemyId, ev.kind, ev.ctx)
+	-- Patrones del rival: cada ataque que observa se registra UNA vez.
+	if ev.rivalId and ev.rivalAction then
+		self.memory:recordRivalAttack(ev.rivalId, ev.rivalAction, ev.ctx)
 	end
 end
 
@@ -137,41 +189,29 @@ function Brain:_mistake(now, action, text)
 	self:_log("error", text, { action = action })
 end
 
--- El jugador pulsó algo (sólo importa en modo compartido).
-function Brain:notifyPlayerInput(now)
-	self.lastPlayerInputAt = now or 0
-end
-
-function Brain:isPlayerTakingOver(now)
-	return (now - self.lastPlayerInputAt) < Brain.TAKEOVER_WINDOW
-end
-
--- Cooldown registrado tras una acción ejecutada.
-function Brain:markUsed(action, now)
-	local cfg = Config.Actions[action]
-	if not cfg then return end
-	self.cooldowns[action] = (now or 0) + (cfg.cooldown or 0)
-	if self.fight then
-		self.fight.actionsUsed[action] = (self.fight.actionsUsed[action] or 0) + 1
+-- Observa al rival y registra sus ataques (una vez por ataque, por fase de windup).
+function Brain:_observeRival(rival, now, analysis)
+	if not rival then return end
+	if rival.action and rival.phase == "windup" then
+		local key = tostring(rival.id) .. ":" .. rival.action .. ":" .. string.format("%.2f", now - (rival.phaseT or 0))
+		if self.lastRivalSeen ~= key then
+			self.lastRivalSeen = key
+			local ctx = { band = analysis.band, hpBand = analysis.hpRatio > 0.6 and "high" or (analysis.hpRatio > 0.3 and "mid" or "low") }
+			self.memory:recordRivalAttack(rival.id, rival.action, ctx)
+		end
 	end
-	self.memory:pushHistory(action)
-	self.memory:recordPreference(action)
-	if cfg.class == "attack" then self.lastAttackAt = now or 0 end
-	if action == "LockOn" then self.lockedUntil = (now or 0) + 3.0 end
 end
 
--- Toma un snapshot y devuelve la intención (o nil si no actúa).
--- snap: ver Perception.lua. now: segundos.
+-- Toma el estado observable y devuelve una intención (o nil).
+-- snap = { me = observe(self), rivals = { observe(rival) }, arenaHalf, dt }
 function Brain:tick(snap, now)
-	if self.recentDefense then
-		self.recentDefense.age = self.recentDefense.age + (snap.dt or 0)
-		if self.recentDefense.age > 0.8 then self.recentDefense = nil end
-	end
+	if self.counterWindow > 0 then self.counterWindow = math.max(0, self.counterWindow - (snap.dt or 0)) end
 
-	-- Guardar snapshot para el retraso de reacción.
 	table.insert(self.snapshots, { t = now, snap = snap })
 	local delay = self:difficulty().reactionTime / math.max(self.reactionSpeed, 0.1)
-	delay = delay / self:style().reactionMult
+	-- Un golpe ligero se prepara en 0.14 s: la latencia nunca debe ser mayor que eso,
+	-- o la IA reaccionaría siempre tarde. Así sigue siendo humana, pero no ciega.
+	delay = math.min(delay, Config.Actions.LightAttack.windup * 0.7)
 	local perceived = nil
 	for i = #self.snapshots, 1, -1 do
 		if self.snapshots[i].t <= now - delay then perceived = self.snapshots[i].snap; break end
@@ -179,85 +219,111 @@ function Brain:tick(snap, now)
 	while #self.snapshots > 0 and self.snapshots[1].t < now - 2 do table.remove(self.snapshots, 1) end
 	if not perceived then return nil end
 
-	if self.mode == "off" or self.mode == "paused" or self.mode == "manual" then
-		return nil
-	end
-	if self.mode == "shared" and self:isPlayerTakingOver(now) then
-		return nil
+	if self.mode == "off" or self.mode == "paused" or self.mode == "manual" then return nil end
+	if self.mode == "shared" and self:isPlayerTakingOver(now) then return nil end
+
+	-- El tiempo de impacto se mide con el reloj actual, no con la percepción retrasada.
+	local current = { me = perceived.me, rivals = perceived.rivals, arenaHalf = perceived.arenaHalf, time = now }
+	local live = snap.rivals or {}
+	local analysis = Perception.Analyze(current)
+	-- Si el rival ya está en windup en el presente, la amenaza es real aunque la
+	-- percepción retrasada no la haya visto todavía: se usa el estado actual.
+	if not analysis.mostUrgent and #live > 0 then
+		local liveAnalysis = Perception.Analyze({ me = snap.me, rivals = live, arenaHalf = perceived.arenaHalf, time = now })
+		if liveAnalysis.mostUrgent then analysis = liveAnalysis end
 	end
 
-	local diffInterval = self:difficulty().decisionInterval / math.max(self.reactionSpeed, 0.1)
-	if now - self.lastDecisionAt < diffInterval then return nil end
+	-- Cadencia: normal cada `interval`, pero una amenaza inminente (eta < 0.35 s)
+	-- fuerza una decisión nueva. Sin esto, un intervalo de 0.3 s deja pasar un
+	-- golpe ligero de 0.14 s de preparación.
+	local interval = self:difficulty().decisionInterval / math.max(self.reactionSpeed, 0.1)
+	-- Una amenaza en windup o en su golpe activo siempre fuerza decisión nueva.
+	local urgent = analysis.mostUrgent and (now - self.lastDecisionAt) >= 0.02
+	if not urgent and now - self.lastDecisionAt < interval then return nil end
 	self.lastDecisionAt = now
 
-	-- La percepción está retrasada, pero el tiempo de impacto debe medirse con el
-	-- reloj actual: así la esquiva no se calcula con un tiempo que ya pasó.
-	local current = {}
-	for k, v in pairs(perceived) do current[k] = v end
-	current.time = now
+	local rival = analysis.target
+	self:_observeRival(rival, now, analysis)
 
-	local analysis = Perception.Analyze(current)
-	-- Reconocer ataque entrante: se registra UNA vez por ataque (enemigo + inicio).
-	if analysis.mostUrgent then
-		local e = analysis.mostUrgent.enemy
-		local key = tostring(e.id) .. ":" .. tostring(e.attack and e.attack.startedAt)
-		if not self.seenAttacks[key] then
-			self.seenAttacks[key] = true
-			self.memory:recordEnemyAttack(e.id, analysis.mostUrgent.kind, {
-				range = analysis.range,
-				hpBand = analysis.hpRatio > 0.6 and "high" or (analysis.hpRatio > 0.3 and "mid" or "low"),
-			})
+	-- Compromiso: una defensa elegida se mantiene durante su duración, salvo que
+	-- la amenaza desaparezca. Sin esto la IA cambia de idea en cada tick.
+	if self.commitment and now < self.commitment.untilT then
+		if analysis.mostUrgent then
+			-- No se vuelve a lanzar la defensa (el motor la rechazaría en cooldown):
+			-- sólo se mantiene la postura y no se cambia a otra acción.
+			return {
+				action = "Wait", movement = { kind = "Hold", speed = 0 },
+				reason = "Mantengo la defensa.", analysis = analysis,
+				rivalId = rival and rival.id, rivalAction = rival and rival.action,
+			}
 		end
 	end
-	for k in pairs(self.seenAttacks) do
-		local startedAt = tonumber(k:match(":(.+)$"))
-		if startedAt and now - startedAt > 5 then self.seenAttacks[k] = nil end
+
+	local style = self:style()
+	local personality = self:personality()
+	local difficulty = self:difficulty()
+
+	-- Cuánto lleva el rival sin actuar: si nadie se mueve, el espadachín debe iniciar.
+	if rival and rival.action then
+		self.rivalIdleSince = nil
+	elseif rival then
+		self.rivalIdleSince = self.rivalIdleSince or now
 	end
+	local rivalIdleFor = rival and self.rivalIdleSince and (now - self.rivalIdleSince) or 0
 
 	local result = Decision.Choose({
+		rivalIdleFor = rivalIdleFor,
 		analysis = analysis,
-		self = perceived.self,
-		target = analysis.target,
-		memory = self.memory,
-		style = self:style(),
-		personality = self:personality(),
-		difficulty = self:difficulty(),
+		me = perceived.me,
+		style = style,
+		personality = personality,
+		difficulty = difficulty,
 		cooldowns = self.cooldowns,
-		now = now,
 		allowed = self.allowed,
-		recentDefense = self.recentDefense,
-		lastAttackAge = self.lastAttackAt and (now - self.lastAttackAt) or nil,
-		locked = now < (self.lockedUntil or -math.huge),
+		memory = self.memory,
 		rng = self.rng,
+		lastAttackAge = self.lastAttackAt and (now - self.lastAttackAt) or nil,
 	})
 
 	local text = Narrator.Explain({
-		action = result.action,
-		best = result.best,
-		analysis = analysis,
-		personality = self:personality(),
-		style = self:style(),
-		mistake = result.mistake,
-		mood = self.mood,
-		memory = self.memory,
+		action = result.action, analysis = analysis, personality = personality,
+		mistake = result.mistake, mood = self.mood, weaponId = self.weaponId,
+		rivalWeaponId = rival and rival.weaponId,
 	})
-	self:_log("decision", text, { action = result.action, score = result.score, best = result.best })
+	self:_log("decision", text, { action = result.action, best = result.best, score = result.score })
 
-	if result.action == "Wait" then
-		return { action = "Wait", duration = Config.Actions.Wait.duration, reason = text, scores = result.scores }
-	end
+	-- El compromiso se fija al confirmar que el motor aceptó la acción (markUsed),
+	-- no al decidirla: así no se repite una defensa que el motor ha rechazado.
+	self.pendingCommit = (result.action == "Block" or result.action == "Dodge" or result.action == "Sidestep") and result.action or nil
 
 	return {
 		action = result.action,
+		movement = result.movement,
 		reason = text,
 		score = result.score,
 		scores = result.scores,
 		mistake = result.mistake,
 		analysis = analysis,
+		rivalId = rival and rival.id,
+		rivalAction = rival and rival.action,
 	}
 end
 
--- Registro de decisiones. Se recorta para no crecer sin límite.
+-- Marca una acción como usada (cooldown, historial y ritmo).
+function Brain:markUsed(action, now)
+	local cfg = Config.Actions[action]
+	if not cfg then return end
+	if self.pendingCommit == action then
+		self.commitment = { action = action, untilT = (now or 0) + (cfg.duration or 0.3) }
+	end
+	self.pendingCommit = nil
+	self.cooldowns[action] = cfg.cooldown or 0
+	if self.fight then self.fight.actionsUsed[action] = (self.fight.actionsUsed[action] or 0) + 1 end
+	self.memory:pushHistory(action)
+	if cfg.class == "attack" then self.lastAttackAt = now or 0 end
+	if action == "LockOn" then self.lockedUntil = (now or 0) + cfg.duration end
+end
+
 function Brain:_log(kind, text, data)
 	table.insert(self.log, { kind = kind, text = text, data = data })
 	while #self.log > 80 do table.remove(self.log, 1) end
@@ -274,34 +340,31 @@ function Brain:getStats()
 		damageTaken = self.memory.stats.damageTaken,
 		current = {
 			damageDealt = f.damageDealt or 0, damageTaken = f.damageTaken or 0,
-			dodges = f.dodges or 0, blocks = f.blocks or 0, counters = f.counters or 0,
-			perfectDodges = f.perfectDodges or 0,
+			dodges = f.dodges or 0, perfectDodges = f.perfectDodges or 0,
+			blocks = f.blocks or 0, parries = f.parries or 0, counters = f.counters or 0,
+			whiffs = f.whiffs or 0,
 		},
 		mood = self.mood,
 	}
 end
 
--- Cierra el combate actual y consolida el aprendizaje.
+-- Cierra el combate: aprende de los errores y lo guarda en la memoria.
 function Brain:endFight(won)
 	local f = self.fight or {}
-	local topMistake, bestAction
-	local counts = {}
-	for _, m in ipairs(f.mistakes or {}) do
-		counts[m.action] = (counts[m.action] or 0) + 1
-	end
-	local worst = -1
+	local counts, topMistake, bestAction = {}, nil, nil
+	for _, m in ipairs(f.mistakes or {}) do counts[m.action] = (counts[m.action] or 0) + 1 end
+	local worst = 0
 	for action, c in pairs(counts) do
 		if c > worst then worst = c; topMistake = "Patrón a corregir: fallos con " .. action end
 	end
 	local bestScore = -1
 	for action, c in pairs(f.actionsUsed or {}) do
 		local s = self.memory:stat(action).score
-		if s > bestScore and c > 0 then bestScore = s; bestAction = action end
+		if c > 0 and s > bestScore then bestScore = s; bestAction = action end
 	end
 	self.memory:endFight({
 		won = won, damageDealt = f.damageDealt, damageTaken = f.damageTaken,
-		dodges = f.dodges, blocks = f.blocks, counters = f.counters,
-		perfectDodges = f.perfectDodges, topMistake = topMistake, bestAction = bestAction,
+		topMistake = topMistake, bestAction = bestAction,
 	})
 	self:_log("fin", (won and "Victoria. " or "Derrota. ") .. (topMistake or "Sin errores destacados."))
 	self.fight = nil

@@ -1,146 +1,129 @@
 -- Perception.lua
--- Convierte un "snapshot" del entorno en conclusiones útiles:
--- enemigo más cercano, distancia, amenazas entrantes con su tiempo de llegada,
--- oportunidades de contraataque, si está acorralado y si está en desventaja.
+-- Convierte lo observable del combate en conclusiones que la IA puede razonar:
+-- distancias, ángulos, amenazas con tiempo de impacto, ventanas de castigo,
+-- ventaja relativa y si el espadachín está acorralado.
 --
--- Este módulo es PURO: no toca Roblox. El adaptador de servidor (Sensors.lua)
--- es quien construye el snapshot a partir de lo que el juego expone
--- (posiciones, HP, atributos del personaje). Así la lógica se prueba fuera de Studio.
---
--- Snapshot esperado:
--- {
---   time = number,
---   self = { pos = Vector3|{x,y,z}, hp, maxHp, stamina, maxStamina, ult (0..1), state, facing = Vector3 },
---   enemies = { { id, pos, hp, maxHp, state, attack = { kind, startedAt, eta, hitDuration } or nil,
---                 recoveringUntil = number or nil, lastAttackAt = number or nil } },
---   walls = { nearbyCount = number, blockedBehind = bool },  -- obstáculos
--- }
+-- Pura: sólo lee el estado de Combat:observe() y del propio luchador. No ve nada
+-- que el juego no exponga. Un rival en fase "windup" es una amenaza que la IA
+-- puede leer; los datos internos (ult, stamina) del rival sólo se ven si la
+-- percepción lo permite (opts.seeRivalStamina).
+
+local Config = require(script.Parent.Config)
+local Weapons = require(script.Parent.Weapons)
 
 local Perception = {}
 
-local function xyz(v)
-	-- Acepta Vector3 de Roblox o tabla {x,y,z} (para pruebas).
-	return v.X or v.x, v.Y or v.y, v.Z or v.z
+local function wrap(a)
+	while a > math.pi do a = a - 2 * math.pi end
+	while a < -math.pi do a = a + 2 * math.pi end
+	return a
 end
 
-local function distance(a, b)
-	local ax, ay, az = xyz(a)
-	local bx, by, bz = xyz(b)
-	local dx, dy, dz = ax - bx, ay - by, az - bz
-	return math.sqrt(dx * dx + dy * dy + dz * dz)
+local function dist(a, b)
+	local dx, dz = a.x - b.x, a.z - b.z
+	return math.sqrt(dx * dx + dz * dz)
 end
-Perception.Distance = distance
+Perception.Distance = dist
 
--- Ángulo (grados) entre la dirección en la que mira self y el enemigo.
-local function angleTo(selfPos, facing, targetPos)
-	local sx, sy, sz = xyz(selfPos)
-	local tx, ty, tz = xyz(targetPos)
-	local fx, fy, fz = xyz(facing or { x = 0, y = 0, z = -1 })
-	local dx, dz = tx - sx, tz - sz
-	local len = math.sqrt(dx * dx + dz * dz)
-	local flen = math.sqrt(fx * fx + fz * fz)
-	if len < 1e-4 or flen < 1e-4 then return 0 end
-	local cos = (dx * fx + dz * fz) / (len * flen)
-	cos = math.max(-1, math.min(1, cos))
-	return math.deg(math.acos(cos))
+-- Ángulo relativo: 0 = el rival está justo delante de mí.
+function Perception.RelativeAngle(me, other)
+	return wrap(math.atan(other.z - me.z, other.x - me.x) - me.facing)
 end
-Perception.AngleTo = angleTo
 
-local function classifyRange(d)
-	if d <= 4.5 then return "close" end
-	if d <= 9 then return "mid" end
-	return "far"
+-- Clasificación de distancia relativa al arma propia.
+function Perception.RangeBand(distance, weaponId)
+	local w = Weapons.Get(weaponId)
+	if distance <= w.reach * 0.55 then return "close" end
+	if distance <= w.reach * 1.1 then return "mid" end
+	if distance <= w.reach * 1.9 then return "far" end
+	return "out"
 end
-Perception.ClassifyRange = classifyRange
 
--- Analiza el snapshot completo.
+-- Analiza el estado observado.
+-- snap = { me = observe(self), rivals = { observe(...) }, time = t }
 function Perception.Analyze(snap)
-	local me = snap.self
-	local result = {
-		target = nil,
-		distance = math.huge,
-		range = "far",
-		threats = {},          -- ataques entrantes ordenados por urgencia
-		mostUrgent = nil,      -- la amenaza más inminente
-		punishTarget = nil,    -- enemigo en recuperación al alcance
-		inDanger = false,      -- hay un ataque entrante que vale la pena responder
+	local me = snap.me
+	local rivals = snap.rivals or {}
+	local r = {
+		time = snap.time,
+		target = nil, distance = math.huge, angle = 0, band = "out",
+		threats = {},          -- ataques rivales en fase windup o active, con tiempo hasta impacto
+		mostUrgent = nil,
+		punish = nil,          -- rival en recuperación al alcance
+		trapped = false,
 		hpRatio = me.hp / math.max(me.maxHp, 1),
-		staminaRatio = me.stamina / math.max(me.maxStamina, 1),
-		trapped = (snap.walls and snap.walls.blockedBehind) or false,
-		crowded = ((snap.walls and snap.walls.nearbyCount) or 0) >= 6,
-		advantage = 0,         -- -1 (en desventaja) .. +1 (ventaja)
+		staminaRatio = me.stamina / 100,
+		advantage = 0,
 		disadvantage = false,
+		nearby = 0,
+		matchup = 0,
+		rivalAttacking = false,
 	}
 
-	local now = snap.time or 0
-	local bestScore = -math.huge
+	for _, o in ipairs(rivals) do
+		if not o.dead then
+			local d = dist(me, o)
+			if d < r.distance then
+				r.distance = d
+				r.target = o
+			end
+			if d <= 14 then r.nearby = r.nearby + 1 end
 
-	for _, e in ipairs(snap.enemies or {}) do
-		local d = distance(me.pos, e.pos)
-		if d < result.distance then
-			result.distance = d
-			result.target = e
-		end
-
-		-- Amenazas: un enemigo atacando cuyo golpe aún no ha llegado.
-		if e.attack then
-			local startedAt = e.attack.startedAt or now
-			local eta = (startedAt + (e.attack.eta or 0.3)) - now
-			if eta > -0.05 and d <= 12 then
+			-- Amenaza: el rival está en preparación o en el golpe activo.
+			if o.action and (o.phase == "windup" or o.phase == "active") then
+				local cfg = Config.Actions[o.action]
+				local left = o.phase == "windup" and (cfg.windup - o.phaseT) + cfg.active or (cfg.active - o.phaseT)
+				left = math.max(left, 0)
+				local heavy = o.action == "HeavyAttack" or o.action == "Ultimate"
 				local threat = {
-					enemy = e,
-					kind = e.attack.kind or "light",
-					eta = math.max(eta, 0),
-					distance = d,
-					-- Un golpe pesado vale más porque cuesta más recibirlo.
-					severity = (e.attack.kind == "heavy" and 1.6) or (e.attack.kind == "ult" and 2.5) or 1.0,
+					rival = o, action = o.action, heavy = heavy, distance = d,
+					eta = (o.phase == "windup") and (cfg.windup - o.phaseT) or 0,
+					window = left,
+					severity = (o.action == "Ultimate" and 2.6) or (heavy and 1.7) or 1.0,
 				}
-				threat.urgency = threat.severity / math.max(threat.eta, 0.05)
-				table.insert(result.threats, threat)
-				if threat.urgency > bestScore then
-					bestScore = threat.urgency
-					result.mostUrgent = threat
+				threat.urgency = threat.severity / math.max(threat.eta + 0.05, 0.05)
+				if d <= Weapons.Get(o.weaponId).reach * 1.6 then
+					table.insert(r.threats, threat)
+				end
+			end
+
+			-- Castigo: el rival está recuperándose y yo estoy al alcance.
+			if o.action and o.phase == "recovery" and d <= Weapons.Get(me.weaponId).reach * 1.2 then
+				local cfg = Config.Actions[o.action]
+				local left = cfg.recovery - o.phaseT
+				if not r.punish or d < r.punish.distance then
+					r.punish = { rival = o, distance = d, windowLeft = left }
 				end
 			end
 		end
-
-		-- Oportunidad de castigo: el enemigo está recuperándose tras un ataque.
-		if e.recoveringUntil and now < e.recoveringUntil and d <= 8 then
-			if not result.punishTarget or d < result.punishTarget.distance then
-				result.punishTarget = { enemy = e, distance = d, windowLeft = e.recoveringUntil - now }
-			end
-		end
 	end
 
-	table.sort(result.threats, function(a, b) return a.urgency > b.urgency end)
+	table.sort(r.threats, function(a, b) return a.urgency > b.urgency end)
+	r.mostUrgent = r.threats[1]
+	r.rivalAttacking = r.mostUrgent ~= nil
 
-	if result.target then
-		result.range = classifyRange(result.distance)
-		result.angle = angleTo(me.pos, me.facing, result.target.pos)
+	if r.target then
+		r.angle = Perception.RelativeAngle(me, r.target)
+		r.band = Perception.RangeBand(r.distance, me.weaponId)
+		r.matchup = Weapons.Matchup(me.weaponId, r.target.weaponId)
 	end
 
-	result.inDanger = result.mostUrgent ~= nil
+	-- Acorralado: un muro (o el borde de la arena) detrás de mí.
+	local arena = snap.arenaHalf or 28
+	local back = me.facing + math.pi
+	local bx, bz = me.x + math.cos(back) * 3, me.z + math.sin(back) * 3
+	r.trapped = math.abs(bx) > arena or math.abs(bz) > arena
 
-	-- Ventaja: combinación de HP relativo y número de enemigos cercanos.
-	local enemyHp, enemyMax = 0, 0
-	for _, e in ipairs(snap.enemies or {}) do
-		if distance(me.pos, e.pos) <= 15 then
-			enemyHp = enemyHp + e.hp
-			enemyMax = enemyMax + e.maxHp
-		end
-	end
-	local enemyRatio = enemyMax > 0 and (enemyHp / enemyMax) or 1
-	local nearCount = 0
-	for _, e in ipairs(snap.enemies or {}) do
-		if distance(me.pos, e.pos) <= 15 then nearCount = nearCount + 1 end
-	end
+	-- Ventaja: vida relativa, energía y superioridad de arma.
+	local hpE = (r.target and r.target.hp / math.max(r.target.maxHp, 1)) or 1
+	local raw = (r.hpRatio - hpE) * 0.8 + (r.staminaRatio - ((r.target and r.target.stamina or 100) / 100)) * 0.3
+	raw = raw + r.matchup * 0.3
+	if r.trapped then raw = raw - 0.25 end
+	if r.nearby > 1 then raw = raw - 0.2 * (r.nearby - 1) end
+	r.advantage = math.max(-1, math.min(1, raw))
+	r.disadvantage = r.advantage < -0.25 or (r.hpRatio < 0.3 and r.nearby > 0)
 
-	local raw = (result.hpRatio - enemyRatio) * 0.8 - math.max(nearCount - 1, 0) * 0.25
-	if result.trapped then raw = raw - 0.25 end
-	result.advantage = math.max(-1, math.min(1, raw))
-	result.disadvantage = result.advantage < -0.25 or (result.hpRatio < 0.3 and nearCount > 0)
-
-	return result
+	return r
 end
 
 return Perception
