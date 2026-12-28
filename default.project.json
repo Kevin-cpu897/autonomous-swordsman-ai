@@ -1,0 +1,23 @@
+{
+  "name": "AutonomousSwordsmanAI",
+  "tree": {
+    "$className": "DataModel",
+    "ReplicatedStorage": {
+      "Shared": {
+        "$path": "src/shared"
+      }
+    },
+    "ServerScriptService": {
+      "SwordsmanAI": {
+        "$path": "src/server"
+      }
+    },
+    "StarterPlayer": {
+      "StarterPlayerScripts": {
+        "SwordsmanPanel": {
+          "$path": "src/client"
+        }
+      }
+    }
+  }
+}
