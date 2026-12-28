@@ -52,7 +52,7 @@ local function observeAll(self, who)
 	return { me = self.combat:observe(who), rivals = rivals, arenaHalf = Config.Combat.arenaHalf, dt = self.dt }
 end
 
--- Aplica una intención a un luchador (acción + movimiento).
+-- Aplica una intención a un luchador: acción y locomoción.
 local function applyIntent(self, f, intent)
 	if not intent then return end
 	if intent.action and intent.action ~= "Wait" then
@@ -64,20 +64,10 @@ local function applyIntent(self, f, intent)
 			self.brain.pendingCommit = nil
 		end
 	end
-	local rivalTarget = nil
-	for _, o in ipairs(self.combat:others(f)) do rivalTarget = o; break end
-	if intent.movement and rivalTarget then
-		local dx, dz = rivalTarget.x - f.x, rivalTarget.z - f.z
-		local len = math.sqrt(dx * dx + dz * dz)
-		local tx, tz = dx, dz
-		if intent.movement.kind == "Retreat" then tx, tz = -dx, -dz end
-		if intent.movement.kind == "Circle" then tx, tz = -dz, dx end
-		if intent.movement.kind == "Hold" then tx, tz = 0, 0 end
-		if intent.movement.kind == "Advance" then tx, tz = dx, dz end
-		self.combat:moveFighter(f, self.dt, { speed = intent.movement.speed, dx = tx, dz = tz }, math.atan(dz, dx))
-	elseif rivalTarget then
-		local dx, dz = rivalTarget.x - f.x, rivalTarget.z - f.z
-		self.combat:moveFighter(f, self.dt, nil, math.atan(dz, dx))
+	local loco = intent.locomotion
+	if loco then
+		local tx = loco.facingTarget
+		self.combat:moveFighter(f, self.dt, { speed = loco.speed, dx = loco.dx, dz = loco.dz }, tx)
 	end
 end
 
@@ -87,6 +77,10 @@ function Duel:Step()
 	self.elapsed = self.elapsed + self.dt
 
 	-- Intenciones de la IA.
+	-- combat:step reinicia self.events. Los eventos emitidos aquí (inicios de acción,
+	-- sobre todo) se guardan ANTES de que se borren, para que ni el puente ni el
+	-- diagnóstico los pierdan.
+	self.combat.events = {}
 	local intent = self.brain:tick(observeAll(self, "IA"), self.elapsed)
 	self.lastIntent = intent
 	applyIntent(self, self.me, intent)
@@ -103,8 +97,10 @@ function Duel:Step()
 		self.combat:moveFighter(self.rival, self.dt, { speed = 2.5, dx = dx, dz = dz }, math.atan(dz, dx))
 	end
 
+	-- Los eventos de applyIntent (start) están en combat.events; step los reinicia.
+	local preStep = self.combat.events
 	self.combat:step(self.dt)
-	-- step reinicia los eventos; los acumulamos aquí para diagnóstico y estadísticas.
+	for _, e in ipairs(preStep) do table.insert(self.eventLog, e) end
 	for _, e in ipairs(self.combat.events) do table.insert(self.eventLog, e) end
 	self.bridge:Process()
 

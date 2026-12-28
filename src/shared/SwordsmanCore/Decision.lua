@@ -14,31 +14,6 @@ local Decision = {}
 
 local function clamp(x, a, b) return math.max(a, math.min(b, x)) end
 
--- Movimientos disponibles (la capa de Roblox los traduce a desplazamiento).
--- Se eligen aparte de las acciones de combate.
-local function chooseMovement(ctx, a)
-	local style = ctx.style
-	local w = Weapons.Get(ctx.me.weaponId)
-	if not a.target then return { kind = "Hold", speed = 0 } end
-	-- Si el rival está fuera de mi alcance preferido, me acerco; si está demasiado cerca, me alejo.
-	local pref = w.profile.preferredRange
-	if style.desiredBand == "close" then pref = w.reach * 0.5
-	elseif style.desiredBand == "far" then pref = w.reach * 1.4 end
-	if a.mostUrgent and a.mostUrgent.distance < w.reach * 0.6 then
-		return { kind = "Retreat", speed = Config.Movement.Retreat.speed }
-	end
-	if a.distance > pref + 0.8 then
-		return { kind = "Advance", speed = Config.Movement.Advance.speed }
-	end
-	if a.distance < pref - 1.2 then
-		return { kind = "Retreat", speed = Config.Movement.Retreat.speed }
-	end
-	if style.circle then
-		return { kind = "Circle", speed = Config.Movement.Circle.speed }
-	end
-	return { kind = "Hold", speed = 0 }
-end
-
 -- Puntuaciones base por situación.
 local function baseScores(ctx, a)
 	local s = {}
@@ -289,7 +264,6 @@ function Decision.Choose(ctx)
 		scores = final,
 		waitScore = waitScore,
 		mistake = chosen ~= best,
-		movement = chooseMovement(ctx, a),
 		reasons = reasons,
 	}
 end

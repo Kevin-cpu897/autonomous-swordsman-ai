@@ -20,6 +20,8 @@ local Memory = require(script.Parent.Memory)
 local Decision = require(script.Parent.Decision)
 local Narrator = require(script.Parent.Narrator)
 local Weapons = require(script.Parent.Weapons)
+local Positioning = require(script.Parent.Positioning)
+local Locomotion = require(script.Parent.Locomotion)
 
 local Brain = {}
 Brain.__index = Brain
@@ -227,7 +229,13 @@ function Brain:tick(snap, now)
 	local interval = self:difficulty().decisionInterval / math.max(self.reactionSpeed, 0.1)
 	-- Una amenaza en windup o en su golpe activo siempre fuerza decisión nueva.
 	local urgent = analysis.mostUrgent and (now - self.lastDecisionAt) >= 0.02
-	if not urgent and now - self.lastDecisionAt < interval then return nil end
+	if not urgent and now - self.lastDecisionAt < interval then
+		-- Sin decisión de acción este tick, pero el movimiento sigue siendo autónomo.
+		local loco, pos = self:locomotionFor(snap, analysis.target, now)
+		self.lastLoco = loco
+		self.lastPos = pos
+		return { action = nil, locomotion = loco, movement = loco, position = pos, reason = nil }
+	end
 	self.lastDecisionAt = now
 
 	local rival = analysis.target
@@ -293,9 +301,25 @@ function Brain:tick(snap, now)
 	-- no al decidirla: así no se repite una defensa que el motor ha rechazado.
 	self.pendingCommit = (result.action == "Block" or result.action == "Dodge" or result.action == "Sidestep") and result.action or nil
 
+	-- Movimiento: el mismo cerebro decide el destino y la forma de llegar.
+	-- Se calcula con el mismo análisis que la acción, así combate y movimiento
+	-- salen de una sola decisión.
+	local pos = Positioning.Choose({
+		me = perceived.me, target = rival, threats = analysis.threats or {},
+		punish = analysis.punish, style = style, memory = nil,
+	})
+	local rush = (analysis.band == "far" or analysis.band == "out") or (analysis.punish ~= nil)
+	local loco = Locomotion.Plan(perceived.me, { x = pos.x, z = pos.z }, rival, rush)
+	if result.action ~= "Wait" and result.action ~= "LightAttack" and result.action ~= "HeavyAttack" then
+		-- Defensas y esquivas: no caminar mientras se ejecutan; mantener la postura.
+		loco = { kind = "Hold", dx = 0, dz = 0, speed = 0, sprint = false, facingTarget = nil }
+	end
+
 	return {
 		action = result.action,
-		movement = result.movement,
+		movement = { kind = loco.kind, dx = loco.dx, dz = loco.dz, speed = loco.speed, sprint = loco.sprint, facingTarget = loco.facingTarget },
+		locomotion = loco,
+		position = pos,
 		reason = text,
 		score = result.score,
 		scores = result.scores,
@@ -340,6 +364,25 @@ function Brain.MergeAnalysis(perceived, snap, now)
 	out.trapped = delayed.trapped
 	out.delayedThreat = delayed.mostUrgent
 	return out
+end
+
+-- Locomoción en cada tick: el movimiento no espera a la cadencia de decisión.
+-- Se recalcula con la percepción actual y sólo cambia la forma de avanzar.
+-- Si el personaje está ocupado con una defensa, mantiene la postura.
+function Brain:locomotionFor(snap, rival, now)
+	local me = snap.me
+	local busy = me.action ~= nil or me.hitstun > 0 or me.parryStun > 0 or me.blocking
+	if busy and not (me.action == "LightAttack" or me.action == "HeavyAttack") then
+		return { kind = "Hold", dx = 0, dz = 0, speed = 0, sprint = false, facingTarget = rival and math.atan(rival.z - me.z, rival.x - me.x) or nil }
+	end
+	local analysis = Perception.Analyze({ me = me, rivals = snap.rivals or {}, arenaHalf = snap.arenaHalf, time = now })
+	local pos = Positioning.Choose({
+		me = me, target = rival, threats = analysis.threats or {},
+		punish = analysis.punish, style = self:style(), memory = nil,
+	})
+	local rush = (analysis.band == "far" or analysis.band == "out") or (analysis.punish ~= nil)
+	local loco = Locomotion.Plan(me, { x = pos.x, z = pos.z }, rival, rush)
+	return loco, pos
 end
 
 -- Marca una acción como usada (cooldown, historial y ritmo).

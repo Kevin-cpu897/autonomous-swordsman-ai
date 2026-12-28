@@ -394,7 +394,7 @@ function Combat:moveFighter(f, dt, move, turnTo)
 		local rate = (f.locked and C.lockTurnRate or C.turnRate) * (busy and C.busyTurnFactor or 1)
 		local d = wrap(turnTo - f.facing)
 		local maxStep = rate * dt
-		f.facing = f.facing + clamp(d, -maxStep, maxStep)
+		f.facing = wrap(f.facing + clamp(d, -maxStep, maxStep))
 	end
 	if move and move.speed and move.speed > 0 and not busy and not f.blocking then
 		local mx, mz = move.dx or 0, move.dz or 0

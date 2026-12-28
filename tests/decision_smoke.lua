@@ -33,4 +33,4 @@ print("B rival lejano -> " .. d2.action)
 -- C: rival en recuperación tras golpe ligero, a 2 studs -> castigo.
 local d3, a3 = decide(me(), rival({ action = "LightAttack", phase = "recovery", phaseT = 0.05 }), 1)
 print("C recuperación -> " .. d3.action .. " (punish=" .. tostring(a3.punish ~= nil) .. ")")
-print("movement C:", d3.movement.kind)
+print("movement C: (ahora lo calcula Brain; ver brain_move_test)")
