@@ -140,10 +140,34 @@ local function baseScores(ctx, a)
 	return s
 end
 
+-- Coste real en energía de defender contra el golpe actual.
+-- Bloquear cuesta según el daño que absorbe; esquivar, un coste fijo.
+local function defenceCost(ctx, name)
+	local t = ctx.analysis.mostUrgent
+	local dmg = 8
+	if t then
+		local cfg = Config.Actions[t.action] or Config.Actions.LightAttack
+		dmg = cfg.damage or 8
+	end
+	if name == "Block" then
+		return dmg * (1 - Config.Actions.Block.reduction) * Config.Combat.blockDrain
+	end
+	return Config.Actions[name].cost or 0
+end
+
 local function available(ctx, name, cfg)
+	-- Primero la regla del motor: si el motor la rechazaría, no se decide.
+	if ctx.canStart and not ctx.canStart(name) then return false end
 	local me = ctx.me
 	local reserve = ctx.style.reserve or 10
 	reserve = reserve + ctx.personality.reserveAdd
+	if name == "Block" then
+		-- Bloquear sólo si la energía después del coste no cae por debajo de la reserva,
+		-- o si el golpe es pesado y no hay alternativa.
+		local after = me.stamina - defenceCost(ctx, name)
+		local heavy = ctx.analysis.mostUrgent and ctx.analysis.mostUrgent.heavy
+		if after < reserve and not heavy then return false end
+	end
 	if cfg.cost and cfg.cost > 0 and (me.stamina - cfg.cost) < reserve then
 		-- Esquivar en peligro puede gastar la reserva.
 		if not (name == "Dodge" and ctx.analysis.mostUrgent) then return false end

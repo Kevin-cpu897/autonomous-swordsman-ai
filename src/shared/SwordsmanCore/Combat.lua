@@ -101,14 +101,24 @@ function Combat:emit(kind, data)
 	table.insert(self.events, data)
 end
 
+-- Regla única de disponibilidad. startAction y la IA la usan, así la IA nunca
+-- decide algo que el motor va a rechazar. Devuelve true o false, y un motivo.
+function Combat:canStart(f, name)
+	local cfg = Config.Actions[name]
+	if not cfg then return false, "desconocida" end
+	if f.dead then return false, "muerto" end
+	if f.action then return false, "ocupado" end
+	if f.hitstun > 0 or f.parryStun > 0 then return false, "aturdido" end
+	if (f.cooldowns[name] or 0) > 0 then return false, "cooldown" end
+	if cfg.cost and cfg.cost > 0 and f.stamina < cfg.cost then return false, "energia" end
+	if name == "Ultimate" and f.ult < C.ultMax then return false, "ult" end
+	return true
+end
+
 -- Inicia una acción si el luchador puede actuar. Devuelve true si empezó.
 function Combat:startAction(f, name)
+	if not self:canStart(f, name) then return false end
 	local cfg = Config.Actions[name]
-	if not cfg or f.dead then return false end
-	if f.action or f.hitstun > 0 or f.parryStun > 0 then return false end
-	if (f.cooldowns[name] or 0) > 0 then return false end
-	if cfg.cost and cfg.cost > 0 and f.stamina < cfg.cost then return false end
-	if name == "Ultimate" and f.ult < C.ultMax then return false end
 
 	if cfg.cost and cfg.cost > 0 then f.stamina = f.stamina - cfg.cost end
 	if name == "Ultimate" then f.ult = 0 end

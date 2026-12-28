@@ -41,13 +41,12 @@ function Brain.new(opts)
 	self.weaponId = opts.weaponId or "Espada"
 	self.allowed = nil
 	self.memory = opts.memory and Memory.Deserialize(opts.memory) or Memory.new()
-	self.cooldowns = {}
+	self.readyAt = {}
 	self.snapshots = {}
 	self.lastDecisionAt = -math.huge
 	self.lastPlayerInputAt = -math.huge
 	self.lastAttackAt = nil
 	self.lockedUntil = -math.huge
-	self.counterWindow = 0
 	self.log = {}
 	self.fight = nil
 	self.rng = opts.rng or math.random
@@ -105,7 +104,7 @@ function Brain:startFight()
 	self.snapshots = {}
 	self.lastDecisionAt = -math.huge
 	self.lastAttackAt = nil
-	self.cooldowns = {}
+	self.readyAt = {}
 end
 
 -- Notifica la entrada del jugador (sólo afecta al modo compartido).
@@ -157,7 +156,6 @@ function Brain:onEvent(ev)
 			if ev.type == "perfect_dodge" then f.perfectDodges = f.perfectDodges + 1 end
 		end
 		self.memory:recordOutcome(ev.action, "dodged", ev.type == "perfect_dodge" and 1 or 0.6)
-		self.counterWindow = Config.Timing.dodgeWindowMax
 		self.mood.confidence = math.min(1, self.mood.confidence + 0.06)
 
 	elseif ev.type == "blocked" then
@@ -167,7 +165,6 @@ function Brain:onEvent(ev)
 	elseif ev.type == "parried" then
 		if f then f.parries = f.parries + 1 end
 		self.memory:recordOutcome(ev.action, "parried", -0.4)
-		self.counterWindow = Config.Combat.parryCounterWindow
 		self:_mistake(now, ev.action, "Me pararon: el golpe quedó expuesto.")
 
 	elseif ev.type == "countered" then
@@ -205,7 +202,6 @@ end
 -- Toma el estado observable y devuelve una intención (o nil).
 -- snap = { me = observe(self), rivals = { observe(rival) }, arenaHalf, dt }
 function Brain:tick(snap, now)
-	if self.counterWindow > 0 then self.counterWindow = math.max(0, self.counterWindow - (snap.dt or 0)) end
 
 	table.insert(self.snapshots, { t = now, snap = snap })
 	local delay = self:difficulty().reactionTime / math.max(self.reactionSpeed, 0.1)
@@ -223,15 +219,7 @@ function Brain:tick(snap, now)
 	if self.mode == "shared" and self:isPlayerTakingOver(now) then return nil end
 
 	-- El tiempo de impacto se mide con el reloj actual, no con la percepción retrasada.
-	local current = { me = perceived.me, rivals = perceived.rivals, arenaHalf = perceived.arenaHalf, time = now }
-	local live = snap.rivals or {}
-	local analysis = Perception.Analyze(current)
-	-- Si el rival ya está en windup en el presente, la amenaza es real aunque la
-	-- percepción retrasada no la haya visto todavía: se usa el estado actual.
-	if not analysis.mostUrgent and #live > 0 then
-		local liveAnalysis = Perception.Analyze({ me = snap.me, rivals = live, arenaHalf = perceived.arenaHalf, time = now })
-		if liveAnalysis.mostUrgent then analysis = liveAnalysis end
-	end
+	local analysis = Brain.MergeAnalysis(perceived, snap, now)
 
 	-- Cadencia: normal cada `interval`, pero una amenaza inminente (eta < 0.35 s)
 	-- fuerza una decisión nueva. Sin esto, un intervalo de 0.3 s deja pasar un
@@ -271,14 +259,23 @@ function Brain:tick(snap, now)
 	end
 	local rivalIdleFor = rival and self.rivalIdleSince and (now - self.rivalIdleSince) or 0
 
+	-- Disponibilidad: la misma regla que aplica el motor (cooldown, energía, ocupado).
+	-- Se pasa como función para no duplicar la lógica del motor.
+	local meNow = snap.me
+	local function canStart(name)
+		if not self.canStartFn then return true end
+		return self.canStartFn(meNow, name)
+	end
+
 	local result = Decision.Choose({
+		canStart = canStart,
 		rivalIdleFor = rivalIdleFor,
 		analysis = analysis,
 		me = perceived.me,
 		style = style,
 		personality = personality,
 		difficulty = difficulty,
-		cooldowns = self.cooldowns,
+		cooldowns = self:remainingCooldowns(now),
 		allowed = self.allowed,
 		memory = self.memory,
 		rng = self.rng,
@@ -309,6 +306,42 @@ function Brain:tick(snap, now)
 	}
 end
 
+-- Cooldowns restantes en segundos para cada acción (0 = disponible).
+function Brain:remainingCooldowns(now)
+	local out = {}
+	for name, t in pairs(self.readyAt or {}) do
+		out[name] = math.max(0, t - (now or 0))
+	end
+	return out
+end
+
+-- Combina la percepción retrasada con el estado en vivo.
+-- Las amenazas y los castigos se toman del estado más reciente disponible: una
+-- defensa que llega ahora no puede quedar oculta por la latencia de reacción, y
+-- una ventana de castigo que está abierta ahora tampoco.
+-- La información del mundo (distancias, ángulos, ventaja) sale del análisis
+-- retrasado, que es el que el jugador "vería" con su latencia.
+function Brain.MergeAnalysis(perceived, snap, now)
+	local delayed = Perception.Analyze({ me = perceived.me, rivals = perceived.rivals, arenaHalf = perceived.arenaHalf, time = now })
+	local live = Perception.Analyze({ me = snap.me, rivals = snap.rivals or {}, arenaHalf = snap.arenaHalf, time = now })
+	-- Regla: lo que está pasando AHORA (fase de golpe, recuperación) se lee en vivo.
+	-- La latencia sólo retrasa la decisión; no puede hacer que la IA responda a un
+	-- golpe que ya terminó. El análisis retrasado queda sólo para medir distancias
+	-- y ventaja, que cambian despacio.
+	local out = live
+	out.distance = delayed.distance
+	out.band = delayed.band
+	out.angle = delayed.angle
+	out.target = live.target or delayed.target
+	out.advantage = delayed.advantage
+	out.disadvantage = delayed.disadvantage
+	out.hpRatio = delayed.hpRatio
+	out.matchup = delayed.matchup
+	out.trapped = delayed.trapped
+	out.delayedThreat = delayed.mostUrgent
+	return out
+end
+
 -- Marca una acción como usada (cooldown, historial y ritmo).
 function Brain:markUsed(action, now)
 	local cfg = Config.Actions[action]
@@ -317,7 +350,10 @@ function Brain:markUsed(action, now)
 		self.commitment = { action = action, untilT = (now or 0) + (cfg.duration or 0.3) }
 	end
 	self.pendingCommit = nil
-	self.cooldowns[action] = cfg.cooldown or 0
+	-- Cooldown guardado como instante de disponibilidad (tiempo absoluto).
+	-- Así no depende de descontar en cada tick y no puede quedarse "atascado".
+	self.readyAt = self.readyAt or {}
+	self.readyAt[action] = (now or 0) + (cfg.cooldown or 0)
 	if self.fight then self.fight.actionsUsed[action] = (self.fight.actionsUsed[action] or 0) + 1 end
 	self.memory:pushHistory(action)
 	if cfg.class == "attack" then self.lastAttackAt = now or 0 end
@@ -368,7 +404,7 @@ function Brain:endFight(won)
 	})
 	self:_log("fin", (won and "Victoria. " or "Derrota. ") .. (topMistake or "Sin errores destacados."))
 	self.fight = nil
-	self.cooldowns = {}
+	self.readyAt = {}
 	self.mode = "off"
 	return self.memory:Serialize()
 end

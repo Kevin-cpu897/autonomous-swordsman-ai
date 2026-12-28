@@ -1,0 +1,8 @@
+local Brain = RT.require(RT.core.Brain)
+local b = Brain.new({})
+b:setMode("auto")
+b:markUsed("Dodge", 1.0)
+local cd = b:remainingCooldowns(1.0)
+print("justo tras usar Dodge: restante =", cd.Dodge)
+print("a t=1.5 restante =", b:remainingCooldowns(1.5).Dodge)
+print("a t=2.0 restante =", b:remainingCooldowns(2.0).Dodge, "(debe ser 0)")

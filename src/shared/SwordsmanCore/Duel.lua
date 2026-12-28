@@ -23,6 +23,10 @@ function Duel.new(opts)
 	self.brain = Brain.new(opts.brainOpts or {})
 	self.brain.weaponId = opts.myWeapon or "Espada"
 	self.brain.rng = function() return self.combat:rand() end
+	-- La IA consulta la misma regla de disponibilidad que aplica el motor.
+	self.brain.canStartFn = function(_, name)
+		return self.combat:canStart(self.me, name)
+	end
 	self.brain:setMode("auto")
 	self.bridge = Bridge.new(self.combat, self.brain, "IA")
 	self.rivalBrain = opts.rivalBrain
